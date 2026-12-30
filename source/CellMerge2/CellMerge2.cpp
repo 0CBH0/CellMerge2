@@ -87,7 +87,7 @@ CellMerge2::CellMerge2(QWidget *parent)
     : QMainWindow(parent)
 {
     ui.setupUi(this);
-	version = QStringLiteral("2.0");
+	version = QStringLiteral("2.1");
 	setWindowTitle(QStringLiteral("CellMerge2  v%1").arg(version));
 	setContextMenuPolicy(Qt::NoContextMenu);
 	setMouseTracking(true);
