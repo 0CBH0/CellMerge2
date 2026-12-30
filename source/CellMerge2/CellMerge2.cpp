@@ -1,7 +1,87 @@
 #include "CellMerge2.h"
+#include <QtEndian>
+#include <climits>
+#include <new>
 
 using namespace std;
 using namespace cv;
+
+namespace
+{
+template <typename T>
+T tiffNumber(const char *bytes, bool littleEndian)
+{
+	const uchar *data = reinterpret_cast<const uchar *>(bytes);
+	return littleEndian ? qFromLittleEndian<T>(data) : qFromBigEndian<T>(data);
+}
+
+bool isBigTiff(const QString &fileName)
+{
+	QFile file(fileName);
+	if (!file.open(QIODevice::ReadOnly)) return false;
+	const QByteArray magic = file.read(4);
+	return magic == QByteArray("II\x2b\0", 4) || magic == QByteArray("MM\0\x2b", 4);
+}
+
+bool tiffRangeIsValid(const QFile &file, quint64 offset, quint64 size)
+{
+	const quint64 fileSize = file.size();
+	return offset <= fileSize && size <= fileSize - offset;
+}
+
+QByteArray tiffRead(QFile &file, quint64 offset, int size)
+{
+	if (!tiffRangeIsValid(file, offset, size) || !file.seek(offset)) return QByteArray();
+	const QByteArray data = file.read(size);
+	return data.size() == size ? data : QByteArray();
+}
+
+QByteArray tiffTagData(QFile &file, const QByteArray &entry, int itemSize, bool littleEndian)
+{
+	if (entry.isEmpty()) return QByteArray();
+	const quint64 count = tiffNumber<quint64>(entry.constData() + 4, littleEndian);
+	if (count == 0 || count > quint64(INT_MAX) / itemSize) return QByteArray();
+	const int size = int(count * itemSize);
+	return size <= 8 ? entry.mid(12, size)
+		: tiffRead(file, tiffNumber<quint64>(entry.constData() + 12, littleEndian), size);
+}
+
+QVector<quint64> tiffIntegers(QFile &file, const QByteArray &entry, bool littleEndian, quint64 count)
+{
+	if (entry.isEmpty() || tiffNumber<quint64>(entry.constData() + 4, littleEndian) != count) return {};
+	const quint16 type = tiffNumber<quint16>(entry.constData() + 2, littleEndian);
+	const int itemSize = type == 3 ? 2 : type == 4 ? 4 : type == 16 ? 8 : 0;
+	if (!itemSize) return {};
+	const QByteArray data = tiffTagData(file, entry, itemSize, littleEndian);
+	QVector<quint64> values;
+	for (int i = 0; i < data.size(); i += itemSize)
+	{
+		const char *item = data.constData() + i;
+		values.append(itemSize == 2 ? tiffNumber<quint16>(item, littleEndian)
+			: itemSize == 4 ? tiffNumber<quint32>(item, littleEndian) : tiffNumber<quint64>(item, littleEndian));
+	}
+	return values;
+}
+
+QByteArray tiffText(QFile &file, const QByteArray &entry, bool littleEndian)
+{
+	if (entry.isEmpty()) return QByteArray();
+	const quint16 type = tiffNumber<quint16>(entry.constData() + 2, littleEndian);
+	if ((type != 1 && type != 2 && type != 7) ||
+		tiffNumber<quint64>(entry.constData() + 4, littleEndian) > 65536) return QByteArray();
+	QByteArray text = tiffTagData(file, entry, 1, littleEndian);
+	const int end = text.indexOf('\0');
+	if (end >= 0) text.truncate(end);
+	return text;
+}
+
+struct TiffStrip
+{
+	quint64 offset;
+	quint64 size;
+};
+
+}
 
 CellMerge2::CellMerge2(QWidget *parent)
     : QMainWindow(parent)
@@ -279,18 +359,12 @@ void CellMerge2::importFunc()
 	QStringList fileNames = QFileDialog::getOpenFileNames(this, QStringLiteral("选择图像文件..."), projectPath, QStringLiteral("图像文件 (*.*)"));
 	if (fileNames.size() == 0 || fileNames[0] == "") return;
 	disableWidget(true);
-	if (fileNames.size() == 1)
+	const QString type = QFileInfo(fileNames[0]).suffix();
+	const int res = fileNames.size() == 1 ? loadFile(fileNames[0], type) : loadSeries(fileNames);
+	if (res != -2)
 	{
-		QStringList info = fileNames[0].split(".");
-		int res = loadFile(fileNames[0], info[info.size() - 1]);
-		if (res == -1 || imageData.layerList.size() == 0) QMessageBox::information(this, QStringLiteral("提示"), QStringLiteral("读取失败!"));
-		else projectName = info[info.size() - 1] == "cmr" ? fileNames[0] : "";
-	}
-	else
-	{
-		int res = loadSeries(fileNames);
-		if (res == -1 || imageData.layerList.size() == 0) QMessageBox::information(this, QStringLiteral("提示"), QStringLiteral("读取失败!"));
-		else projectName = "";
+		if (res == -1 || imageData.layerList.empty()) QMessageBox::information(this, QStringLiteral("提示"), QStringLiteral("读取失败!"));
+		else projectName = type == "cmr" && fileNames.size() == 1 ? fileNames[0] : "";
 	}
 	disableWidget(false);
 }
@@ -322,13 +396,20 @@ void CellMerge2::exportFunc()
 
 int CellMerge2::loadFile(QString fileName, QString type)
 {
+	const bool bigTiff = (type.compare("tif", Qt::CaseInsensitive) == 0 ||
+		type.compare("tiff", Qt::CaseInsensitive) == 0) && isBigTiff(fileName);
 	int res = 0;
 	if (type == "cmr") res = readCMR(fileName);
 	else if (type == "lif") res = readLIF(fileName);
 	else if (type == "oir") res = readOIR(fileName);
+	else if (bigTiff) res = readTIF(fileName);
 	else res = readIMG(fileName);
-	if (res == -1 || imageData.layerList.size() == 0 || imageData.depth == 0) return res;
-	imageData.calcMode();
+	if (res != 0 || imageData.layerList.size() == 0 || imageData.depth == 0) return res;
+	if (!bigTiff)
+	{
+		statusMsgLabel->clear();
+		imageData.calcMode();
+	}
 	Size labelSize = Size(ui.mainForm->size().width(), ui.mainForm->size().height());
 	roi = Rect(0, 0, imageData.size.width, imageData.size.height);
 	setMode(0);
@@ -370,39 +451,90 @@ int CellMerge2::loadSeries(QStringList fileNames)
 {
 	if (fileNames.size() == 0) return -1;
 	fileNames.sort();
+	QStringList stackFiles;
+	for (const QString &fileName : fileNames)
+		if (isBigTiff(fileName)) stackFiles.append(fileName);
+	if (!stackFiles.isEmpty())
+	{
+		if (stackFiles.size() != fileNames.size()) return -1;
+		QString fileName = stackFiles[0];
+		if (stackFiles.size() > 1)
+		{
+			bool accepted = false;
+			fileName = QInputDialog::getItem(this, QStringLiteral("导入 BigTIFF"),
+				QStringLiteral("选择图像文件"), stackFiles, 0, false, &accepted);
+			if (!accepted) return -2;
+		}
+		return loadFile(fileName, "tif");
+	}
 	QTextCodec *code = QTextCodec::codecForName("GB2312");
 	string fileNameConv = code->fromUnicode(fileNames[0]).data();
 	Mat img = imread(fileNameConv);
 	if (!img.data) return -1;
 	imageData.release();
 	imageData.fileName = fileNames[0].toStdString();
-	imageData.depth = fileNames.size();
-	imageData.size = Size(img.cols, img.rows);
-	imageData.addLayer("Blue", Vec3b(0, 0, 255));
-	imageData.addLayer("Green", Vec3b(0, 255, 0));
-	imageData.addLayer("Red", Vec3b(255, 0, 0));
-	for (int i = 0; i < fileNames.size(); i++)
+	QMessageBox::StandardButton res = QMessageBox::question(this, QStringLiteral("选项"), QStringLiteral("导入图像组是否为序列？"));
+	if (res == QMessageBox::Yes)
 	{
-		fileNameConv = code->fromUnicode(fileNames[i]).data();
-		img = imread(fileNameConv);
-		if (!img.data || imageData.size != Size(img.cols, img.rows))
+		imageData.depth = fileNames.size();
+		imageData.size = Size(img.cols, img.rows);
+		imageData.addLayer("Blue", Vec3b(0, 0, 255));
+		imageData.addLayer("Green", Vec3b(0, 255, 0));
+		imageData.addLayer("Red", Vec3b(255, 0, 0));
+		for (int i = 0; i < fileNames.size(); i++)
 		{
-			imageData.release();
-			return -1;
+			fileNameConv = code->fromUnicode(fileNames[i]).data();
+			img = imread(fileNameConv);
+			if (!img.data || imageData.size != Size(img.cols, img.rows))
+			{
+				imageData.release();
+				return -1;
+			}
+			vector<Mat> chs;
+			split(img, chs);
+			imageData.layerList[0].matList[i] = chs[0].clone();
+			imageData.normalize(0, i);
+			imageData.layerList[1].matList[i] = chs[1].clone();
+			imageData.normalize(1, i);
+			imageData.layerList[2].matList[i] = chs[2].clone();
+			imageData.normalize(2, i);
+			imageData.nucId = 0;
+			for (size_t j = 0; j < chs.size(); j++) chs[j].release();
+			vector<Mat>().swap(chs);
 		}
-		vector<Mat> chs;
-		split(img, chs);
-		imageData.layerList[0].matList[i] = chs[0].clone();
-		imageData.normalize(0, i);
-		imageData.layerList[1].matList[i] = chs[1].clone();
-		imageData.normalize(1, i);
-		imageData.layerList[2].matList[i] = chs[2].clone();
-		imageData.normalize(2, i);
-		imageData.nucId = 0;
-		for (size_t j = 0; j < chs.size(); j++) chs[j].release();
-		vector<Mat>().swap(chs);
+	}
+	else
+	{
+		imageData.depth = 1;
+		imageData.size = Size(img.cols, img.rows);
+		imageData.addLayer("Blue", Vec3b(0, 0, 255));
+		imageData.addLayer("Green", Vec3b(0, 255, 0));
+		imageData.addLayer("Red", Vec3b(255, 0, 0));
+		for (int i = 0; i < fileNames.size(); i++)
+		{
+			fileNameConv = code->fromUnicode(fileNames[i]).data();
+			img = imread(fileNameConv);
+			if (!img.data || imageData.size != Size(img.cols, img.rows))
+			{
+				imageData.release();
+				return -1;
+			}
+			Scalar chs_sum = sum(img);
+			vector<Mat> chs;
+			split(img, chs);
+			if (chs_sum[0] >= chs_sum[1] && chs_sum[0] >= chs_sum[2]) imageData.layerList[0].matList[0] = chs[0].clone();
+			else if (chs_sum[1] >= chs_sum[0] && chs_sum[1] >= chs_sum[2]) imageData.layerList[1].matList[0] = chs[1].clone();
+			else if (chs_sum[2] >= chs_sum[0] && chs_sum[2] >= chs_sum[1]) imageData.layerList[2].matList[0] = chs[2].clone();
+			imageData.nucId = 0;
+			for (size_t j = 0; j < chs.size(); j++) chs[j].release();
+			vector<Mat>().swap(chs);
+		}
+		imageData.normalize(0, 0);
+		imageData.normalize(1, 0);
+		imageData.normalize(2, 0);
 	}
 	img.release();
+	statusMsgLabel->clear();
 	imageData.calcMode();
 	Size labelSize = Size(ui.mainForm->size().width(), ui.mainForm->size().height());
 	roi = Rect(0, 0, imageData.size.width, imageData.size.height);
@@ -583,6 +715,209 @@ int CellMerge2::writeCMR(QString fileName)
 	}
 	fclose(cmr);
 	return 0;
+}
+
+int CellMerge2::readTIF(QString fileName)
+try
+{
+	QFile file(fileName);
+	if (!file.open(QIODevice::ReadOnly)) return -1;
+	const QByteArray header = file.read(16);
+	if (header.size() != 16) return -1;
+	const bool littleEndian = header.startsWith("II");
+	if ((!littleEndian && !header.startsWith("MM")) ||
+		tiffNumber<quint16>(header.constData() + 2, littleEndian) != 43 ||
+		tiffNumber<quint16>(header.constData() + 4, littleEndian) != 8 ||
+		tiffNumber<quint16>(header.constData() + 6, littleEndian) != 0) return -1;
+
+	int channels = 0, slices = 0, frames = 0, pageCount = 0;
+	int timePoints = 1, phasesPerTimePoint = 1;
+	Size size;
+	QStringList wavelengths;
+	double pixelX = 0, pixelY = 0, stepZ = 0;
+	vector<vector<TiffStrip>> pages;
+	QSet<quint64> visited;
+	quint64 offset = tiffNumber<quint64>(header.constData() + 8, littleEndian);
+	while (offset)
+	{
+		if (offset < 16 || visited.contains(offset) || (pageCount && pages.size() >= size_t(pageCount))) return -1;
+		visited.insert(offset);
+		const QByteArray countBytes = tiffRead(file, offset, 8);
+		if (countBytes.isEmpty()) return -1;
+		const quint64 count = tiffNumber<quint64>(countBytes.constData(), littleEndian);
+		if (count == 0 || count > 65536) return -1;
+		const QByteArray directory = tiffRead(file, offset + 8, int(count * 20 + 8));
+		if (directory.isEmpty()) return -1;
+		QHash<quint16, QByteArray> tags;
+		for (int i = 0; i < directory.size() - 8; i += 20)
+			tags.insert(tiffNumber<quint16>(directory.constData() + i, littleEndian), directory.mid(i, 20));
+		offset = tiffNumber<quint64>(directory.constData() + count * 20, littleEndian);
+		const auto value = [&](quint16 tag, quint64 fallback = 0) -> quint64
+		{
+			if (!tags.contains(tag)) return fallback;
+			const auto values = tiffIntegers(file, tags.value(tag), littleEndian, 1);
+			return values.size() == 1 ? values[0] : 0;
+		};
+
+		const quint64 width = value(256), height = value(257);
+		if (width == 0 || height == 0 || width > quint64(INT_MAX) / height ||
+			value(258) != 16 || value(259, 1) != 1 || value(262) != 1 || value(266, 1) != 1 ||
+			value(274, 1) != 1 || value(277, 1) != 1 || value(317, 1) != 1 || value(339, 1) != 1)
+			return -1;
+		if (pages.empty())
+		{
+			size = Size(int(width), int(height));
+			const QByteArray description = tiffText(file, tags.value(270), littleEndian);
+			if (!description.startsWith("ImageJ=")) return -1;
+			QHash<QByteArray, QByteArray> fields;
+			for (const QByteArray &line : description.split('\n'))
+			{
+				const int separator = line.indexOf('=');
+				if (separator > 0) fields.insert(line.left(separator), line.mid(separator + 1).trimmed());
+			}
+			channels = fields.value("channels", "1").toInt();
+			slices = fields.value("slices", "1").toInt();
+			frames = fields.value("frames", "1").toInt();
+			if (channels < 1 || slices < 1 || frames < 1 || channels > INT_MAX / slices ||
+				frames > INT_MAX / (channels * slices)) return -1;
+			pageCount = channels * slices * frames;
+			if (fields.value("images").toInt() != pageCount ||
+				quint64(pageCount) > quint64(file.size()) / (width * height * 2)) return -1;
+			// ImageJ may flatten SIM illumination phases into frames. The vendor axes are C-T-phase-Z.
+			timePoints = frames;
+			const auto acquisitionAxes = tiffText(file, tags.value(65091), littleEndian).split('-');
+			if (acquisitionAxes.size() >= 4 && acquisitionAxes[0].toInt() == channels &&
+				acquisitionAxes[3].toInt() == slices)
+			{
+				const int acquisitionTimes = acquisitionAxes[1].toInt();
+				const int acquisitionPhases = acquisitionAxes[2].toInt();
+				if (acquisitionTimes > 0 && acquisitionPhases > 1 &&
+					frames % acquisitionPhases == 0 && frames / acquisitionPhases == acquisitionTimes)
+				{
+					timePoints = acquisitionTimes;
+					phasesPerTimePoint = acquisitionPhases;
+				}
+			}
+			wavelengths = QString::fromLatin1(tiffText(file, tags.value(65005), littleEndian)).split(',');
+			const quint64 unit = value(296, 1);
+			const double unitUm = unit == 3 ? 10000.0 : unit == 2 ? 25400.0 : 0;
+			const auto pixelSpacing = [&](quint16 tag) -> double
+			{
+				const QByteArray entry = tags.value(tag);
+				if (entry.isEmpty() || tiffNumber<quint16>(entry.constData() + 2, littleEndian) != 5)
+					return 0;
+				const QByteArray rational = tiffTagData(file, entry, 8, littleEndian);
+				if (rational.size() != 8) return 0;
+				const quint32 numerator = tiffNumber<quint32>(rational.constData(), littleEndian);
+				const quint32 denominator = tiffNumber<quint32>(rational.constData() + 4, littleEndian);
+				return numerator && denominator ? unitUm * denominator / numerator : 0;
+			};
+			pixelX = pixelSpacing(282);
+			pixelY = pixelSpacing(283);
+			// The acquisition grid keeps the physical Z step when the SIM export changes XY sampling.
+			const auto grid = tiffText(file, tags.value(65173), littleEndian).split('_');
+			if (grid.size() == 3) stepZ = grid[2].toDouble();
+			const QByteArray zUnit = fields.value("zUnit", fields.value("unit")).toLower();
+			if (!(stepZ > 0) && (zUnit == "micron" || zUnit == "um")) stepZ = fields.value("spacing").toDouble();
+		}
+		if (Size(int(width), int(height)) != size) return -1;
+		const quint64 rowsPerStrip = value(278, height);
+		if (rowsPerStrip == 0) return -1;
+		const quint64 stripCount = 1 + (height - 1) / rowsPerStrip;
+		const auto stripOffsets = tiffIntegers(file, tags.value(273), littleEndian, stripCount);
+		const auto stripSizes = tiffIntegers(file, tags.value(279), littleEndian, stripCount);
+		if (stripOffsets.isEmpty() || stripSizes.isEmpty()) return -1;
+		vector<TiffStrip> strips;
+		quint64 rowsLeft = height;
+		for (int i = 0; i < stripOffsets.size(); ++i)
+		{
+			const quint64 rows = qMin(rowsLeft, rowsPerStrip);
+			const quint64 bytes = rows * width * 2;
+			if (stripOffsets[i] < 16 || stripSizes[i] != bytes || !tiffRangeIsValid(file, stripOffsets[i], bytes)) return -1;
+			strips.push_back({stripOffsets[i], bytes});
+			rowsLeft -= rows;
+		}
+		pages.push_back(std::move(strips));
+	}
+	if (pageCount == 0 || pages.size() != size_t(pageCount)) return -1;
+
+	int timePoint = 1;
+	if (timePoints > 1)
+	{
+		bool accepted = false;
+		timePoint = QInputDialog::getInt(this, QStringLiteral("导入 BigTIFF"),
+			QStringLiteral("选择时间点"), 1, 1, timePoints, 1, &accepted);
+		if (!accepted) return -2;
+	}
+
+	// Load the first illumination phase of the selected time point for raw SIM preview.
+	const int firstPage = (timePoint - 1) * phasesPerTimePoint * slices * channels;
+	Mat plane(size, CV_16UC1);
+	const bool swapBytes = littleEndian != (QSysInfo::ByteOrder == QSysInfo::LittleEndian);
+	const auto readPlane = [&](int z, int c) -> bool
+	{
+		// ImageJ stores channels fastest within each Z slice and time point.
+		char *dst = reinterpret_cast<char *>(plane.data);
+		for (const TiffStrip &strip : pages[firstPage + z * channels + c])
+		{
+			if (!file.seek(strip.offset) || file.read(dst, strip.size) != qint64(strip.size)) return false;
+			dst += strip.size;
+		}
+		if (swapBytes)
+			for (size_t i = 0; i < plane.total(); ++i)
+			{
+				quint16 &pixel = plane.ptr<quint16>()[i];
+				pixel = qbswap(pixel);
+			}
+		return true;
+	};
+
+	ImageData stack(fileName.toStdString(), size, slices);
+	const Vec3b colors[] = { Vec3b(0, 128, 255), Vec3b(0, 255, 0), Vec3b(255, 0, 0), Vec3b(255, 0, 255) };
+	for (int c = 0; c < channels; ++c)
+	{
+		const QString wave = wavelengths.value(c).trimmed();
+		bool hasWave = false;
+		const int nm = wave.toInt(&hasWave);
+		const int colorIndex = nm == 405 ? 0 : nm == 488 ? 1 : nm == 561 ? 2 : nm == 638 ? 3 : c % 4;
+		const QString name = hasWave && nm > 0 ? QStringLiteral("%1 nm").arg(nm) : QStringLiteral("C%1").arg(c + 1);
+		stack.addLayer(name.toStdString(), colors[colorIndex]);
+		double channelMax = 0;
+		for (int z = 0; z < slices; ++z)
+		{
+			if (!readPlane(z, c)) return -1;
+			double planeMax;
+			minMaxLoc(plane, nullptr, &planeMax);
+			channelMax = qMax(channelMax, planeMax);
+		}
+		// The display and CMR pipeline uses 8-bit layers. Keep the same scale across this channel's stack.
+		for (int z = 0; z < slices; ++z)
+		{
+			if (!readPlane(z, c)) return -1;
+			plane.convertTo(stack.layerList[c].matList[z], CV_8UC1, channelMax > 0 ? 255.0 / channelMax : 1.0);
+		}
+	}
+
+	imageData.initial(stack.fileName, stack.size, stack.depth);
+	imageData.layerList.swap(stack.layerList);
+	imageData.dpMax = slices - 1;
+	QString summary = QStringLiteral("BigTIFF | C=%1 Z=%2 T=%3/%4").arg(channels).arg(slices).arg(timePoint).arg(timePoints);
+	if (phasesPerTimePoint > 1)
+		summary += QStringLiteral(" | SIM phase=1/%1").arg(phasesPerTimePoint);
+	if (pixelX > 0 && pixelY > 0)
+		summary += QStringLiteral(" | XY %1 x %2 um").arg(pixelX, 0, 'g', 5).arg(pixelY, 0, 'g', 5);
+	if (stepZ > 0) summary += QStringLiteral(" | dZ %1 um").arg(stepZ, 0, 'g', 5);
+	statusMsgLabel->setText(summary);
+	return 0;
+}
+catch (const cv::Exception &error)
+{
+	qWarning("Cannot load BigTIFF: %s", error.what());
+	return -1;
+}
+catch (const std::bad_alloc &)
+{
+	return -1;
 }
 
 int CellMerge2::readLIF(QString fileName)
